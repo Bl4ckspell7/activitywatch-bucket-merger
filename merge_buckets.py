@@ -1,196 +1,295 @@
 #!/usr/bin/env python3
 """
-Script to merge ActivityWatch buckets in exported JSON file.
+Merge ActivityWatch buckets from exported JSON files and aw-server (Python) SQLite databases.
 """
 
+import argparse
 import json
+import shutil
+import sqlite3
+import tempfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
-# Configuration
-INPUT_FILES: List[str] = [
-    "aw-buckets-export.json",
-    # "another-export.json",
-    # "yet-another-export.json",
+Bucket = dict[str, Any]
+Event = dict[str, Any]
+
+SQLITE_MAGIC: bytes = b"SQLite format 3\x00"
+
+MERGE_PREFIXES: list[str] = [
+    "aw-watcher-afk",
+    "aw-watcher-window",
+    "aw-watcher-web-firefox",
+    "aw-watcher-web-chrome",
 ]
-OUTPUT_FILE: str = "aw-buckets-merged.json"
-HOSTNAME: str = "my-desktop"
 
 
-def merge_bucket_events(buckets: List[Dict[str, Any]], hostname: str) -> Dict[str, Any]:
+def parse_ts(ts: str) -> datetime:
+    """Parse an ActivityWatch timestamp ("Z", "+00:00", space separator, nanoseconds) to UTC."""
+    dt: datetime = datetime.fromisoformat(ts)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def load_export(path: Path) -> dict[str, Bucket]:
+    """Load the buckets of an ActivityWatch JSON export."""
+    with open(path, "r", encoding="utf-8") as f:
+        data: dict[str, Any] = json.load(f)
+    if "buckets" not in data:
+        print(f"Warning: 'buckets' key not found in {path}, skipping")
+        return {}
+    return data["buckets"]
+
+
+def is_sqlite(path: Path) -> bool:
+    """Tell an SQLite database from a JSON export by its header."""
+    with open(path, "rb") as f:
+        return f.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
+
+
+def load_peewee_db(path: Path) -> dict[str, Bucket]:
+    """Load the buckets of an aw-server (Python) peewee-sqlite.v2.db in export format."""
+    # Work on a copy: SQLite leaves -shm/-wal next to a WAL database even when opened
+    # read-only, and can't open one at all on a read-only mount (e.g. a hibernated Windows).
+    with tempfile.TemporaryDirectory() as tmp:
+        db_copy: Path = Path(tmp) / path.name
+        shutil.copyfile(path, db_copy)
+        wal: Path = path.with_name(f"{path.name}-wal")
+        if wal.exists():
+            shutil.copyfile(wal, db_copy.with_name(f"{db_copy.name}-wal"))
+        con: sqlite3.Connection = sqlite3.connect(db_copy)
+        try:
+            return read_peewee_buckets(con, path)
+        finally:
+            con.close()
+
+
+def read_peewee_buckets(con: sqlite3.Connection, path: Path) -> dict[str, Bucket]:
+    """Read all buckets and their events from an open aw-server (Python) database."""
+    columns: set[str] = {
+        row[1] for row in con.execute("PRAGMA table_info(bucketmodel)")
+    }
+    if not columns:
+        raise ValueError(
+            f"{path} has no bucketmodel table (aw-server-rust DBs are not supported)"
+        )
+    # bucketmodel.datastr only exists since aw-server 2023
+    if "datastr" in columns:
+        bucket_query: str = "SELECT key, id, created, name, type, client, hostname, datastr FROM bucketmodel"
+    else:
+        bucket_query = "SELECT key, id, created, name, type, client, hostname, NULL FROM bucketmodel"
+
+    buckets: dict[str, Bucket] = {}
+    bucket_rows: list[tuple[Any, ...]] = con.execute(bucket_query).fetchall()
+    for (
+        key,
+        bucket_id,
+        created,
+        name,
+        bucket_type,
+        client,
+        hostname,
+        datastr,
+    ) in bucket_rows:
+        events: list[Event] = [
+            {
+                "timestamp": parse_ts(ts).isoformat(),
+                "duration": float(duration),
+                "data": json.loads(event_data),
+            }
+            for ts, duration, event_data in con.execute(
+                "SELECT timestamp, duration, datastr FROM eventmodel WHERE bucket_id = ?",
+                (key,),
+            )
+        ]
+        buckets[bucket_id] = {
+            "id": bucket_id,
+            # Older DBs store naive, space-separated times that aw-server-rust rejects
+            "created": parse_ts(created).isoformat(),
+            "name": name,
+            "type": bucket_type,
+            "client": client,
+            "hostname": hostname,
+            "data": json.loads(datastr) if datastr else {},
+            "events": events,
+        }
+    return buckets
+
+
+def merge_bucket_events(buckets: list[Bucket], hostname: str) -> tuple[Bucket, int]:
     """
     Merge multiple buckets into one by combining their events.
 
-    Args:
-        buckets: List of bucket dictionaries to merge
-        hostname: Hostname to set for the merged bucket
+    Events with the same start and data are one event seen in several exports (or written twice
+    by a watcher); the shorter copies lie inside the longest, so only the longest is kept.
 
     Returns:
-        Merged bucket dictionary
+        The merged bucket and the number of duplicate events dropped.
     """
     if not buckets:
         raise ValueError("No buckets to merge")
 
-    # Use the first bucket as base
-    merged: Dict[str, Any] = buckets[0].copy()
-
-    # Set hostname
+    # Use the first bucket as base; last_updated is stale after a merge
+    merged: Bucket = {
+        k: v for k, v in buckets[0].items() if k not in ("events", "last_updated")
+    }
     merged["hostname"] = hostname
+    created: list[str] = [b["created"] for b in buckets if b.get("created")]
+    if created:
+        merged["created"] = min(created, key=parse_ts)
 
-    # Combine all events from all buckets
-    all_events: List[Dict[str, Any]] = []
+    longest: dict[tuple[datetime, str], tuple[datetime, Event]] = {}
+    total: int = 0
     for bucket in buckets:
-        if "events" in bucket:
-            all_events.extend(bucket["events"])
+        for event in bucket.get("events") or []:
+            total += 1
+            start: datetime = parse_ts(event["timestamp"])
+            key: tuple[datetime, str] = (
+                start,
+                json.dumps(event["data"], sort_keys=True),
+            )
+            kept: tuple[datetime, Event] | None = longest.get(key)
+            if kept is None or float(event["duration"]) > float(kept[1]["duration"]):
+                # Event ids are per source DB and collide across sources
+                longest[key] = (start, {k: v for k, v in event.items() if k != "id"})
 
-    # Sort events by timestamp
-    all_events.sort(key=lambda e: e.get("timestamp", ""))
+    ordered: list[tuple[datetime, Event]] = sorted(
+        longest.values(), key=lambda item: item[0]
+    )
+    if ordered:
+        end: datetime = max(
+            s + timedelta(seconds=float(e["duration"])) for s, e in ordered
+        )
+        merged["metadata"] = {
+            "start": ordered[0][0].isoformat(),
+            "end": end.isoformat(),
+        }
+    else:
+        merged["metadata"] = {"start": None, "end": None}
+    merged["events"] = [event for _, event in ordered]
 
-    merged["events"] = all_events
-
-    return merged
+    return merged, total - len(ordered)
 
 
-def merge_aw_buckets(input_files: List[Path], output_file: Path, hostname: str) -> None:
+def merge_aw_buckets(input_files: list[Path], output_file: Path, hostname: str) -> None:
     """
-    Merge ActivityWatch buckets from multiple JSON export files.
+    Merge ActivityWatch buckets from multiple export files and aw-server databases.
 
     Args:
-        input_files: List of paths to input JSON files
+        input_files: JSON exports, or aw-server (Python) .db files
         output_file: Path to output JSON file
         hostname: Hostname to set for all buckets
     """
-    # Collect all buckets from all input files
-    all_buckets: Dict[str, Any] = {}
+    all_buckets: dict[str, list[Bucket]] = {}
 
     for input_file in input_files:
         print(f"\nReading file: {input_file}")
+        if is_sqlite(input_file):
+            file_buckets: dict[str, Bucket] = load_peewee_db(input_file)
+        else:
+            file_buckets = load_export(input_file)
 
-        # Read input file
-        with open(input_file, "r", encoding="utf-8") as f:
-            data: Dict[str, Any] = json.load(f)
-
-        if "buckets" not in data:
-            print(f"Warning: 'buckets' key not found in {input_file}, skipping")
-            continue
-
-        file_buckets: Dict[str, Any] = data["buckets"]
-
-        # Merge buckets from this file into all_buckets
         for bucket_name, bucket_data in file_buckets.items():
-            if bucket_name in all_buckets:
-                # Bucket already exists, merge events
-                print(f"  Merging duplicate bucket: {bucket_name}")
-                if "events" in bucket_data:
-                    if "events" not in all_buckets[bucket_name]:
-                        all_buckets[bucket_name]["events"] = []
-                    all_buckets[bucket_name]["events"].extend(bucket_data["events"])
-            else:
-                # New bucket
-                all_buckets[bucket_name] = bucket_data
-                print(f"  Found bucket: {bucket_name}")
+            events: int = len(bucket_data.get("events") or [])
+            print(f"  Found bucket: {bucket_name} ({events} events)")
+            all_buckets.setdefault(bucket_name, []).append(bucket_data)
 
     print(f"\nTotal unique buckets collected: {len(all_buckets)}")
 
-    # Define prefixes to merge
-    merge_prefixes: List[str] = [
-        "aw-watcher-afk",
-        "aw-watcher-window",
-        "aw-watcher-web-firefox",
-        "aw-watcher-web-chrome",
-    ]
-
-    # Group buckets by prefix
-    bucket_groups: Dict[str, List[str]] = {prefix: [] for prefix in merge_prefixes}
-    processed_keys: set[str] = set()
-
-    for bucket_name in all_buckets.keys():
-        for prefix in merge_prefixes:
+    groups: dict[str, list[str]] = {}
+    for bucket_name in all_buckets:
+        target_name: str = bucket_name
+        for prefix in MERGE_PREFIXES:
             if bucket_name.startswith(prefix):
-                bucket_groups[prefix].append(bucket_name)
-                processed_keys.add(bucket_name)
+                target_name = f"{prefix}_{hostname}"
                 break
+        groups.setdefault(target_name, []).append(bucket_name)
 
-    # Create new buckets dictionary
-    new_buckets: Dict[str, Any] = {}
+    new_buckets: dict[str, Bucket] = {}
 
-    # Process each group
-    print("\nMerging buckets by prefix:")
-    for prefix, bucket_names in bucket_groups.items():
-        if not bucket_names:
-            continue
-
-        # Create target name with hostname
-        target_name: str = f"{prefix}_{hostname}"
-
-        buckets_to_merge: List[Dict[str, Any]] = []
+    print("\nMerging buckets:")
+    for target_name, bucket_names in groups.items():
+        buckets_to_merge: list[Bucket] = []
         for bucket_name in bucket_names:
-            buckets_to_merge.append(all_buckets[bucket_name])
+            buckets_to_merge.extend(all_buckets[bucket_name])
             print(f"  {bucket_name}")
 
-        merged_bucket: Dict[str, Any] = merge_bucket_events(buckets_to_merge, hostname)
-        # Update bucket ID to match the target name
+        merged_bucket: Bucket
+        dropped: int
+        merged_bucket, dropped = merge_bucket_events(buckets_to_merge, hostname)
         merged_bucket["id"] = target_name
         new_buckets[target_name] = merged_bucket
-        print(f"→ Merged {len(buckets_to_merge)} buckets into: {target_name}")
-        print(f"  Total events: {len(merged_bucket.get('events', []))}")
+        if len(buckets_to_merge) > 1:
+            print(f"→ Merged {len(buckets_to_merge)} buckets into: {target_name}")
+        else:
+            print(f"→ Kept: {target_name}")
+        print(
+            f"  Total events: {len(merged_bucket['events'])} ({dropped} duplicates dropped)"
+        )
 
-    # Copy over any buckets that weren't part of merge groups and set their hostname
-    print("\nKeeping unchanged buckets:")
-    for key, bucket in all_buckets.items():
-        if key not in processed_keys:
-            bucket["hostname"] = hostname
-            new_buckets[key] = bucket
-            print(f"  {key}")
-
-    # Create output data structure
-    output_data: Dict[str, Any] = {"buckets": new_buckets}
-
-    # Write output file with proper formatting
+    output_data: dict[str, Any] = {"buckets": new_buckets}
     with open(output_file, "w", encoding="utf-8") as f:
         json.dump(output_data, f, indent=2, ensure_ascii=False)
 
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print(f"Success! Merged buckets written to: {output_file}")
     print(f"Input files processed: {len(input_files)}")
     print(f"Original buckets: {len(all_buckets)}")
     print(f"New buckets: {len(new_buckets)}")
-    print(f"{'='*60}")
-
-    # Format the output file for better readability
-    print(f"\nFormatting output file...")
-    with open(output_file, "r", encoding="utf-8") as f:
-        data: Dict[str, Any] = json.load(f)
-
-    with open(output_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False, sort_keys=False)
-
-    print(f"✓ Output file formatted successfully")
+    print(f"{'=' * 60}")
 
 
 def main() -> None:
     """Main entry point."""
-    input_files: List[Path] = [Path(f) for f in INPUT_FILES]
-    output_file: Path = Path(OUTPUT_FILE)
+    parser: argparse.ArgumentParser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "inputs",
+        nargs="+",
+        type=Path,
+        help="ActivityWatch JSON exports, or aw-server (Python) peewee-sqlite.v2.db files",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path("aw-buckets-merged.json"),
+        help="output JSON file",
+    )
+    parser.add_argument(
+        "--hostname", required=True, help="hostname to set for all buckets"
+    )
+    args: argparse.Namespace = parser.parse_args()
 
-    # Check all input files exist
-    missing_files: List[Path] = []
-    for input_file in input_files:
-        if not input_file.exists():
-            missing_files.append(input_file)
+    input_files: list[Path] = args.inputs
+    output_file: Path = args.output
+    hostname: str = args.hostname
 
+    missing_files: list[Path] = [f for f in input_files if not f.exists()]
     if missing_files:
         print("Error: The following input files were not found:")
         for f in missing_files:
             print(f"  - {f}")
         raise SystemExit(1)
 
+    if output_file.exists() and any(output_file.samefile(f) for f in input_files):
+        print(f"Error: Output file {output_file} is also an input file")
+        raise SystemExit(1)
+
     if output_file.exists():
         print(f"Warning: Output file {output_file} will be overwritten")
 
     try:
-        merge_aw_buckets(input_files, output_file, HOSTNAME)
-    except Exception as e:
+        merge_aw_buckets(input_files, output_file, hostname)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        sqlite3.Error,
+    ) as e:
         print(f"Error: {e}")
         raise SystemExit(1)
 
