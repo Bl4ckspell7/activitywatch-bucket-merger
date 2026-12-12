@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """
-Merge ActivityWatch buckets from exported JSON files.
+Merge ActivityWatch buckets from exported JSON files and aw-server (Python) SQLite databases.
 """
 
 import argparse
 import json
+import shutil
+import sqlite3
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 Bucket = dict[str, Any]
 Event = dict[str, Any]
+
+SQLITE_MAGIC: bytes = b"SQLite format 3\x00"
 
 MERGE_PREFIXES: list[str] = [
     "aw-watcher-afk",
@@ -36,6 +41,81 @@ def load_export(path: Path) -> dict[str, Bucket]:
         print(f"Warning: 'buckets' key not found in {path}, skipping")
         return {}
     return data["buckets"]
+
+
+def is_sqlite(path: Path) -> bool:
+    """Tell an SQLite database from a JSON export by its header."""
+    with open(path, "rb") as f:
+        return f.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
+
+
+def load_peewee_db(path: Path) -> dict[str, Bucket]:
+    """Load the buckets of an aw-server (Python) peewee-sqlite.v2.db in export format."""
+    # Work on a copy: SQLite leaves -shm/-wal next to a WAL database even when opened
+    # read-only, and can't open one at all on a read-only mount (e.g. a hibernated Windows).
+    with tempfile.TemporaryDirectory() as tmp:
+        db_copy: Path = Path(tmp) / path.name
+        shutil.copyfile(path, db_copy)
+        wal: Path = path.with_name(f"{path.name}-wal")
+        if wal.exists():
+            shutil.copyfile(wal, db_copy.with_name(f"{db_copy.name}-wal"))
+        con: sqlite3.Connection = sqlite3.connect(db_copy)
+        try:
+            return read_peewee_buckets(con, path)
+        finally:
+            con.close()
+
+
+def read_peewee_buckets(con: sqlite3.Connection, path: Path) -> dict[str, Bucket]:
+    """Read all buckets and their events from an open aw-server (Python) database."""
+    columns: set[str] = {
+        row[1] for row in con.execute("PRAGMA table_info(bucketmodel)")
+    }
+    if not columns:
+        raise ValueError(
+            f"{path} has no bucketmodel table (aw-server-rust DBs are not supported)"
+        )
+    # bucketmodel.datastr only exists since aw-server 2023
+    if "datastr" in columns:
+        bucket_query: str = "SELECT key, id, created, name, type, client, hostname, datastr FROM bucketmodel"
+    else:
+        bucket_query = "SELECT key, id, created, name, type, client, hostname, NULL FROM bucketmodel"
+
+    buckets: dict[str, Bucket] = {}
+    bucket_rows: list[tuple[Any, ...]] = con.execute(bucket_query).fetchall()
+    for (
+        key,
+        bucket_id,
+        created,
+        name,
+        bucket_type,
+        client,
+        hostname,
+        datastr,
+    ) in bucket_rows:
+        events: list[Event] = [
+            {
+                "timestamp": parse_ts(ts).isoformat(),
+                "duration": float(duration),
+                "data": json.loads(event_data),
+            }
+            for ts, duration, event_data in con.execute(
+                "SELECT timestamp, duration, datastr FROM eventmodel WHERE bucket_id = ?",
+                (key,),
+            )
+        ]
+        buckets[bucket_id] = {
+            "id": bucket_id,
+            # Older DBs store naive, space-separated times that aw-server-rust rejects
+            "created": parse_ts(created).isoformat(),
+            "name": name,
+            "type": bucket_type,
+            "client": client,
+            "hostname": hostname,
+            "data": json.loads(datastr) if datastr else {},
+            "events": events,
+        }
+    return buckets
 
 
 def merge_bucket_events(buckets: list[Bucket], hostname: str) -> tuple[Bucket, int]:
@@ -95,10 +175,10 @@ def merge_bucket_events(buckets: list[Bucket], hostname: str) -> tuple[Bucket, i
 
 def merge_aw_buckets(input_files: list[Path], output_file: Path, hostname: str) -> None:
     """
-    Merge ActivityWatch buckets from multiple JSON export files.
+    Merge ActivityWatch buckets from multiple export files and aw-server databases.
 
     Args:
-        input_files: List of paths to input JSON files
+        input_files: JSON exports, or aw-server (Python) .db files
         output_file: Path to output JSON file
         hostname: Hostname to set for all buckets
     """
@@ -106,7 +186,10 @@ def merge_aw_buckets(input_files: list[Path], output_file: Path, hostname: str) 
 
     for input_file in input_files:
         print(f"\nReading file: {input_file}")
-        file_buckets: dict[str, Bucket] = load_export(input_file)
+        if is_sqlite(input_file):
+            file_buckets: dict[str, Bucket] = load_peewee_db(input_file)
+        else:
+            file_buckets = load_export(input_file)
 
         for bucket_name, bucket_data in file_buckets.items():
             events: int = len(bucket_data.get("events") or [])
@@ -165,7 +248,7 @@ def main() -> None:
         "inputs",
         nargs="+",
         type=Path,
-        help="ActivityWatch JSON exports",
+        help="ActivityWatch JSON exports, or aw-server (Python) peewee-sqlite.v2.db files",
     )
     parser.add_argument(
         "-o",
@@ -205,6 +288,7 @@ def main() -> None:
         KeyError,
         TypeError,
         AttributeError,
+        sqlite3.Error,
     ) as e:
         print(f"Error: {e}")
         raise SystemExit(1)
